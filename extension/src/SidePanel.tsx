@@ -371,6 +371,7 @@ export function SidePanel() {
   const resolveSandboxReady = useRef<(() => void) | null>(null);
   const sandboxRequests = useRef(new Map<string, SandboxRequest>());
   const jobToken = useRef(0);
+  const apiTestToken = useRef(0);
   const jobId = useRef(crypto.randomUUID());
   const overlayRevision = useRef(0);
   const selectionToken = useRef(0);
@@ -782,12 +783,14 @@ export function SidePanel() {
     setSettingsSaved(false);
     setApiSettings((current) => ({ ...current, [field]: value }));
     if (field === "baseUrl" || field === "apiKey") {
+      apiTestToken.current += 1;
       setAvailableModels([]);
       setApiConnection(IDLE_API_CONNECTION);
     }
   };
 
   const testApiConnection = async () => {
+    const token = ++apiTestToken.current;
     let endpoint: string;
     let pattern: string;
     try {
@@ -835,6 +838,7 @@ export function SidePanel() {
           throw new CompatibleApiError("invalid_json", { cause: caught });
         }
         const modelIds = extractModelIds(payload);
+        if (apiTestToken.current !== token) return;
         setAvailableModels(modelIds);
         if (!apiSettings.model.trim() && modelIds.length > 0) {
           setApiSettings((current) => ({ ...current, model: modelIds[0] }));
@@ -857,6 +861,7 @@ export function SidePanel() {
         window.clearTimeout(timeout);
       }
     } catch (caught) {
+      if (apiTestToken.current !== token) return;
       const issue = describeCompatibleApiError(caught, "models");
       setAvailableModels([]);
       setApiConnection({ tone: "error", ...issue });

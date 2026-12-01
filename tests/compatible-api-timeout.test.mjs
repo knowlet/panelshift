@@ -14,13 +14,13 @@ function visit(node) {
   if (ts.isFunctionDeclaration(node) && ["translateWithCompatibleApi", "parseTranslationPayload", "isRecord"].includes(node.name?.text)) {
     declarations.push(node.getText(ast));
   }
-  if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "testApiConnection") {
+  if (ts.isVariableDeclaration(node) && ["updateApiSetting", "testApiConnection"].includes(node.name.getText(ast))) {
     declarations.push(`const ${node.getText(ast)};`);
   }
   ts.forEachChild(node, visit);
 }
 visit(ast);
-assert.equal(declarations.length, 4);
+assert.equal(declarations.length, 5);
 const compiled = ts.transpileModule(declarations.join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -34,19 +34,25 @@ function harness(operation, scenario) {
   let models = [];
   let connection;
   let releaseBody;
+  let openHeaders;
   const settings = { baseUrl: "https://example.invalid/v1", apiKey: "", model: "test-model" };
   const context = vm.createContext({
     ...compatibleApi, URL, DOMException, AbortController,
     apiSettings: settings,
     setAvailableModels(value) { models = value; },
-    setApiSettings() {},
+    setApiSettings(update) {
+      Object.assign(settings, typeof update === "function" ? update(settings) : update);
+    },
+    setSettingsSaved() {},
+    apiTestToken: { current: 0 },
+    IDLE_API_CONNECTION: { tone: "idle", title: "", detail: "" },
     setApiConnection(value) { connection = value; },
     chrome: { permissions: { async request() { return true; } } },
     window: {
       setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, at: now + delay }); return id; },
       clearTimeout(id) { timers.delete(id); },
     },
-    async fetch(_url, { signal }) {
+    async fetch(url, { signal }) {
       signals.push(signal);
       const waitForAbort = () => new Promise((_resolve, reject) => {
         if (signal.aborted) reject(new DOMException("Aborted", "AbortError"));
@@ -54,6 +60,25 @@ function harness(operation, scenario) {
       });
       if (scenario === "headers-stall") return waitForAbort();
       if (scenario === "network-error") throw new TypeError("offline");
+      if (scenario === "body-stall") {
+        await new Promise((resolve, reject) => {
+          openHeaders = resolve;
+          if (signal.aborted) reject(new DOMException("Aborted", "AbortError"));
+          else signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      if (scenario === "superseded") {
+        const replacement = new URL(url).hostname === "b.example";
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            if (!replacement) return waitForAbort();
+            await new Promise((resolve) => { releaseBody = resolve; });
+            return { data: [{ id: "model-b" }] };
+          },
+        };
+      }
       return {
         ok: !scenario.startsWith("http-"), status: 503,
         async json() {
@@ -72,9 +97,11 @@ function harness(operation, scenario) {
       };
     },
   });
-  vm.runInContext(`${compiled}\n globalThis.request = ${operation === "models" ? "testApiConnection" : "() => translateWithCompatibleApi([{ id: '1', sourceText: 'hello' }], apiSettings)"};`, context);
+  vm.runInContext(`${compiled}\n globalThis.request = ${operation === "models" ? "testApiConnection" : "() => translateWithCompatibleApi([{ id: '1', sourceText: 'hello' }], apiSettings)"};\n globalThis.editSetting = updateApiSetting;`, context);
   return {
     timers, signals,
+    edit(field, value) { context.editSetting(field, value); },
+    async headers() { openHeaders(); await flush(); },
     async release() { releaseBody(); await flush(); },
     get models() { return models; }, get connection() { return connection; },
     async start() {
@@ -100,6 +127,10 @@ for (const [operation, deadline] of [["translation", 30_000], ["models", 15_000]
         assert.equal(result.settled, false);
         await h.advance(deadline - 1);
         assert.equal(result.settled, false);
+        if (scenario === "body-stall") {
+          await h.headers();
+          assert.equal(result.settled, false);
+        }
         await h.advance(1);
         assert.equal(result.settled, true, "request must settle at its deadline even after headers arrive");
         if (operation === "translation") assert.equal(result.error?.code, "timeout");
@@ -129,7 +160,12 @@ for (const [operation, deadline] of [["translation", 30_000], ["models", 15_000]
       if (operation === "translation") {
         if (scenario === "delayed-success") assert.equal(result.value[0], "譯文");
         else { assert.equal(result.error.code, "http_error"); assert.equal(result.error.providerMessage, "unavailable"); }
-      } else assert.equal(h.connection.tone, scenario === "delayed-success" ? "success" : "error");
+      } else if (scenario === "delayed-success") {
+        assert.equal(h.connection.tone, "success");
+      } else {
+        assert.equal(h.connection.tone, "error");
+        assert.equal(h.connection.title, compatibleApi.describeCompatibleApiError(new compatibleApi.CompatibleApiError("http_error", { status: 503 })).title);
+      }
     });
   }
   for (const scenario of ["success", "invalid-json", "http-error", "http-invalid", "network-error"]) {
@@ -154,3 +190,31 @@ for (const [operation, deadline] of [["translation", 30_000], ["models", 15_000]
     });
   }
 }
+
+test("models: a stalled previous base URL cannot replace a newer result", async () => {
+  const h = harness("models", "superseded");
+  const stale = await h.start();
+  assert.equal(stale.settled, false);
+  assert.equal(h.connection.tone, "testing");
+  h.edit("baseUrl", "https://b.example/v1");
+  assert.equal(h.connection.tone, "idle");
+  assert.equal(h.models.length, 0);
+  const current = await h.start();
+  await h.advance(1_000);
+  assert.equal(current.settled, false);
+  await h.release();
+  assert.equal(current.settled, true);
+  assert.equal(h.connection.tone, "success");
+  assert.equal(h.connection.title, "連線成功");
+  assert.equal(h.models.length, 1);
+  assert.equal(h.models[0], "model-b");
+  await h.advance(14_000);
+  assert.equal(stale.settled, true);
+  assert.equal(h.signals[0].aborted, true);
+  assert.equal(h.signals[1].aborted, false);
+  assert.equal(h.connection.tone, "success");
+  assert.equal(h.connection.title, "連線成功");
+  assert.equal(h.models.length, 1);
+  assert.equal(h.models[0], "model-b");
+  assert.equal(h.timers.size, 0);
+});
