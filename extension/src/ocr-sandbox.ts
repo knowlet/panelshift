@@ -1,16 +1,12 @@
-type OcrModelKey = "det" | "rec";
+import type { OcrResult } from "@paddleocr/paddleocr-js";
 
-interface OcrResultItem {
-  poly: Array<readonly [number, number]>;
-  text: string;
-  score: number;
-}
+type OcrModelKey = "det" | "rec";
 
 interface OcrRunner {
   predict(
     input: Blob,
     params?: { textDetBoxThresh?: number; textRecScoreThresh?: number },
-  ): Promise<Array<{ items: OcrResultItem[] }>>;
+  ): Promise<Array<Pick<OcrResult, "image" | "items">>>;
   dispose?: () => Promise<void>;
 }
 
@@ -142,13 +138,14 @@ async function runOcr(message: RunMessage) {
     throw new Error("IMAGE_SIZE_INVALID");
   }
   const blob = new Blob([message.buffer], { type: message.mime || "image/png" });
-  const results = await predict(blob, message.modelLanguage, message.requestId);
-  const items = (results[0]?.items ?? []).map((item) => ({
+  const [result] = await predict(blob, message.modelLanguage, message.requestId);
+  if (!result) throw new Error("OCR_SANDBOX_RESULT_INVALID");
+  const items = result.items.map((item) => ({
     poly: item.poly.map(([x, y]) => [x, y]),
     text: item.text,
     score: item.score,
   }));
-  post({ type: "RESULT", requestId: message.requestId, items });
+  post({ type: "RESULT", requestId: message.requestId, image: result.image, items });
 }
 
 window.addEventListener("message", (event) => {

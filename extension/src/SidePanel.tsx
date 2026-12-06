@@ -103,9 +103,14 @@ interface OcrResultItem {
   score: number;
 }
 
+interface SandboxOcrResult {
+  image: { width: number; height: number };
+  items: OcrResultItem[];
+}
+
 interface SandboxRequest {
   token: number;
-  resolve(items: OcrResultItem[]): void;
+  resolve(result: SandboxOcrResult): void;
   reject(error: Error): void;
 }
 
@@ -192,6 +197,10 @@ function isPageImageSelection(value: unknown): value is PageImageSelection {
     && typeof value.url === "string"
     && typeof value.naturalWidth === "number"
     && typeof value.naturalHeight === "number";
+}
+
+function isPixelDimension(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 function isOcrResultItem(value: unknown): value is OcrResultItem {
@@ -484,10 +493,12 @@ export function SidePanel() {
       requests.delete(event.data.requestId);
       if (event.data.type === "RESULT" && Array.isArray(event.data.items)) {
         const items = event.data.items.filter(isOcrResultItem);
-        if (items.length !== event.data.items.length) {
+        const image = event.data.image;
+        if (items.length !== event.data.items.length || !isRecord(image)
+          || !isPixelDimension(image.width) || !isPixelDimension(image.height)) {
           request.reject(new Error("OCR_SANDBOX_RESULT_INVALID"));
         } else {
-          request.resolve(items);
+          request.resolve({ items, image: { width: image.width, height: image.height } });
         }
         return;
       }
@@ -513,7 +524,7 @@ export function SidePanel() {
     const buffer = await blob.arrayBuffer();
     if (jobToken.current !== token) throw new Error("OCR_CANCELLED");
     const requestId = crypto.randomUUID();
-    return new Promise<OcrResultItem[]>((resolve, reject) => {
+    return new Promise<SandboxOcrResult>((resolve, reject) => {
       const target = ocrFrame.current?.contentWindow;
       if (!target) {
         reject(new Error("OCR_SANDBOX_UNAVAILABLE"));
@@ -662,6 +673,7 @@ export function SidePanel() {
         && message.pageInstanceId === loadedImage.selection.pageInstanceId
         && message.imageId === loadedImage.selection.imageId
       ) {
+        jobToken.current += 1;
         setLoadedImage(null);
         setRegions([]);
         setStatus("error");
@@ -901,10 +913,10 @@ export function SidePanel() {
       const modelLanguage = sourceLanguage === "en" ? "en" : "japan";
       setStatusText("正在偵測與辨識文字區域");
       setProgress(34);
-      const results = await runSandboxOcr(loadedImage.blob, modelLanguage, token);
+      const { items, image } = await runSandboxOcr(loadedImage.blob, modelLanguage, token);
       if (jobToken.current !== token) return;
 
-      const rawItems: RawOcrItem[] = results.map((item) => ({
+      const rawItems: RawOcrItem[] = items.map((item) => ({
         poly: item.poly.map(([x, y]) => [x, y] as const),
         text: item.text,
         score: item.score,
@@ -913,8 +925,9 @@ export function SidePanel() {
       setProgress(68);
       nextRegions = buildTranslationRegions(
         rawItems,
-        loadedImage.selection.naturalWidth,
-        loadedImage.selection.naturalHeight,
+        // OCR polygons use decoded pixels, not the page's density-corrected CSS dimensions.
+        image.width,
+        image.height,
         sourceLanguage,
         readingOrder,
       );
