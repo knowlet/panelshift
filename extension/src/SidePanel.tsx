@@ -24,6 +24,7 @@ import {
   compatibleApiResponseError,
   describeCompatibleApiError,
   extractModelIds,
+  normalizeCompatibleApiBaseUrl,
 } from "./compatible-api.mjs";
 
 type EngineMode = "openai" | "chrome" | "ocr";
@@ -234,19 +235,26 @@ function parseTranslationPayload(content: string, regions: TranslationRegion[]) 
   });
 }
 
+function endpointIdentity(value: string) {
+  try {
+    return normalizeCompatibleApiBaseUrl(value);
+  } catch {
+    return value.trim();
+  }
+}
+
 async function translateWithCompatibleApi(
   regions: TranslationRegion[],
   settings: ApiSettings,
+  controller: AbortController,
 ) {
   if (!settings.model.trim() || !settings.baseUrl.trim()) {
     throw new CompatibleApiError("configuration_missing");
   }
   const endpoint = buildCompatibleApiUrl(settings.baseUrl, "chat/completions");
-  const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 30_000);
-  let response: Response;
   try {
-    response = await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: buildCompatibleApiHeaders(settings.apiKey, true),
       signal: controller.signal,
@@ -355,6 +363,7 @@ export function SidePanel() {
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
   const [overlayVisible, setOverlayVisible] = useState(true);
   const [apiSettings, setApiSettings] = useState<ApiSettings>(DEFAULT_API_SETTINGS);
+  const [apiSettingsLoaded, setApiSettingsLoaded] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [apiConnection, setApiConnection] = useState<ApiConnectionState>(IDLE_API_CONNECTION);
@@ -371,10 +380,20 @@ export function SidePanel() {
   const resolveSandboxReady = useRef<(() => void) | null>(null);
   const sandboxRequests = useRef(new Map<string, SandboxRequest>());
   const jobToken = useRef(0);
-  const apiTestToken = useRef(0);
+  const modelsRequest = useRef<AbortController | null>(null);
+  const translationRequest = useRef<AbortController | null>(null);
+
   const jobId = useRef(crypto.randomUUID());
   const overlayRevision = useRef(0);
   const selectionToken = useRef(0);
+
+  useEffect(() => () => {
+    modelsRequest.current?.abort();
+    modelsRequest.current = null;
+    translationRequest.current?.abort();
+    translationRequest.current = null;
+    jobToken.current += 1;
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -386,6 +405,10 @@ export function SidePanel() {
         apiKey: typeof settings.apiKey === "string" ? settings.apiKey : "",
         model: typeof settings.model === "string" ? settings.model : "",
       });
+    }).catch(() => {
+      if (active) setError("無法載入已儲存的 API 設定，請檢查瀏覽器的擴充套件儲存空間。");
+    }).finally(() => {
+      if (active) setApiSettingsLoaded(true);
     });
     return () => {
       active = false;
@@ -545,6 +568,8 @@ export function SidePanel() {
     const token = selectionToken.current + 1;
     selectionToken.current = token;
     jobToken.current += 1;
+    translationRequest.current?.abort();
+    translationRequest.current = null;
     setStatus("loading-image");
     setStatusText("正在讀取頁面圖片");
     setProgress(5);
@@ -781,16 +806,23 @@ export function SidePanel() {
 
   const updateApiSetting = (field: keyof ApiSettings, value: string) => {
     setSettingsSaved(false);
-    setApiSettings((current) => ({ ...current, [field]: value }));
-    if (field === "baseUrl" || field === "apiKey") {
-      apiTestToken.current += 1;
+    const changedEndpoint = field === "baseUrl"
+      && endpointIdentity(value) !== endpointIdentity(apiSettings.baseUrl);
+    setApiSettings((current) => changedEndpoint
+      ? { baseUrl: value, apiKey: "", model: "" }
+      : { ...current, [field]: value });
+    if (changedEndpoint || field === "apiKey") {
+      modelsRequest.current?.abort();
+      modelsRequest.current = null;
       setAvailableModels([]);
       setApiConnection(IDLE_API_CONNECTION);
+    }
+    if (translationRequest.current && (changedEndpoint || field !== "baseUrl")) {
+      cancelOcr("翻譯設定已變更，請重新辨識並翻譯。");
     }
   };
 
   const testApiConnection = async () => {
-    const token = ++apiTestToken.current;
     let endpoint: string;
     let pattern: string;
     try {
@@ -810,6 +842,10 @@ export function SidePanel() {
     });
     setAvailableModels([]);
 
+    const controller = new AbortController();
+    modelsRequest.current?.abort();
+    modelsRequest.current = controller;
+    let timeout: number | undefined;
     try {
       let granted: boolean;
       try {
@@ -817,54 +853,50 @@ export function SidePanel() {
       } catch (caught) {
         throw new CompatibleApiError("permission_denied", { cause: caught });
       }
+      if (modelsRequest.current !== controller) return;
       if (!granted) throw new CompatibleApiError("permission_denied");
 
-      const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 15_000);
-      let response: Response;
-      try {
-        response = await fetch(endpoint, {
-          method: "GET",
-          headers: buildCompatibleApiHeaders(apiSettings.apiKey),
-          cache: "no-store",
-          signal: controller.signal,
-        });
+      timeout = window.setTimeout(() => controller.abort(), 15_000);
+      const response = await fetch(endpoint, {
+        method: "GET",
+        headers: buildCompatibleApiHeaders(apiSettings.apiKey),
+        cache: "no-store",
+        signal: controller.signal,
+      });
 
-        if (!response.ok) throw await compatibleApiResponseError(response);
-        let payload: unknown;
-        try {
-          payload = await response.json();
-        } catch (caught) {
-          throw new CompatibleApiError("invalid_json", { cause: caught });
-        }
-        const modelIds = extractModelIds(payload);
-        if (apiTestToken.current !== token) return;
-        setAvailableModels(modelIds);
-        if (!apiSettings.model.trim() && modelIds.length > 0) {
-          setApiSettings((current) => ({ ...current, model: modelIds[0] }));
-        }
-        setApiConnection(modelIds.length > 0 ? {
-          tone: "success",
-          title: "連線成功",
-          detail: `已載入 ${modelIds.length} 個模型，可直接輸入篩選或從清單選擇。`,
-        } : {
-          tone: "warning",
-          title: "連線成功，但沒有模型清單",
-          detail: "服務回傳空的 data 陣列；請手動輸入 Model 後儲存。",
-        });
+      if (!response.ok) throw await compatibleApiResponseError(response);
+      let payload: unknown;
+      try {
+        payload = await response.json();
       } catch (caught) {
-        if (controller.signal.aborted || (caught instanceof DOMException && caught.name === "AbortError")) {
-          throw new CompatibleApiError("timeout", { cause: caught });
-        }
-        throw caught;
-      } finally {
-        window.clearTimeout(timeout);
+        throw new CompatibleApiError("invalid_json", { cause: caught });
       }
+      if (modelsRequest.current !== controller) return;
+      const modelIds = extractModelIds(payload);
+      setAvailableModels(modelIds);
+      if (!apiSettings.model.trim() && modelIds.length > 0) {
+        setApiSettings((current) => current.model.trim() ? current : { ...current, model: modelIds[0] });
+      }
+      setApiConnection(modelIds.length > 0 ? {
+        tone: "success",
+        title: "連線成功",
+        detail: `已載入 ${modelIds.length} 個模型，可直接輸入篩選或從清單選擇。`,
+      } : {
+        tone: "warning",
+        title: "連線成功，但沒有模型清單",
+        detail: "服務回傳空的 data 陣列；請手動輸入 Model 後儲存。",
+      });
     } catch (caught) {
-      if (apiTestToken.current !== token) return;
-      const issue = describeCompatibleApiError(caught, "models");
+      if (modelsRequest.current !== controller) return;
+      const issue = describeCompatibleApiError(
+        controller.signal.aborted ? new CompatibleApiError("timeout", { cause: caught }) : caught,
+        "models",
+      );
       setAvailableModels([]);
       setApiConnection({ tone: "error", ...issue });
+    } finally {
+      window.clearTimeout(timeout);
+      if (modelsRequest.current === controller) modelsRequest.current = null;
     }
   };
 
@@ -886,9 +918,12 @@ export function SidePanel() {
       && engine === "openai"
       && apiPattern
     ) {
-      apiPermissionPromise = chrome.permissions.request({ origins: [apiPattern] });
+      apiPermissionPromise = chrome.permissions.request({ origins: [apiPattern] }).catch(() => false);
     }
 
+    const controller = engine === "openai" ? new AbortController() : null;
+    translationRequest.current?.abort();
+    translationRequest.current = controller;
     const token = jobToken.current + 1;
     jobToken.current = token;
     jobId.current = crypto.randomUUID();
@@ -925,6 +960,7 @@ export function SidePanel() {
       );
       if (!nextRegions.length) {
         setStatus("error");
+        if (translationRequest.current === controller) translationRequest.current = null;
         setStatusText("找不到可辨識文字");
         setProgress(0);
         setError("這張圖片裡找不到英文或日文文字。可嘗試更清晰的圖片或指定原文語言。");
@@ -933,6 +969,7 @@ export function SidePanel() {
       setRegions(nextRegions);
     } catch (caught) {
       if (jobToken.current !== token) return;
+      if (translationRequest.current === controller) translationRequest.current = null;
       console.error("[Panelshift] PP-OCRv5 failed.", caught);
       setStatus("error");
       setStatusText("辨識未完成");
@@ -962,21 +999,16 @@ export function SidePanel() {
           buildCompatibleApiUrl(apiSettings.baseUrl, "chat/completions");
           throw new CompatibleApiError("base_url_invalid");
         }
-        if (!apiPermissionPromise) throw new CompatibleApiError("permission_denied");
-        let granted: boolean;
-        try {
-          granted = await apiPermissionPromise;
-        } catch (cause) {
-          throw new CompatibleApiError("permission_denied", { cause });
-        }
+        if (!apiPermissionPromise || !controller) throw new CompatibleApiError("permission_denied");
+        const granted = await apiPermissionPromise;
+        if (jobToken.current !== token || controller.signal.aborted) return;
         if (!granted) throw new CompatibleApiError("permission_denied");
-        translations = await translateWithCompatibleApi(nextRegions, apiSettings);
-        setEngineUsed("OpenAI 相容 API");
+        translations = await translateWithCompatibleApi(nextRegions, apiSettings, controller);
       } else {
         translations = await translateWithChrome(nextRegions, updateTranslationProgress);
-        setEngineUsed("Chrome Translator");
       }
       if (jobToken.current !== token) return;
+      setEngineUsed(engine === "openai" ? "OpenAI 相容 API" : "Chrome Translator");
       setRegions(applyTranslations(nextRegions, translations));
       setStatus("done");
       setStatusText("翻譯完成，正在套用");
@@ -998,18 +1030,22 @@ export function SidePanel() {
         setNotice("Chrome Translator 無法完成翻譯，可能是語言套件尚未下載或瀏覽器暫時無法使用；已保留 OCR 文字。");
       }
       setEngineUsed("僅 OCR");
+    } finally {
+      if (translationRequest.current === controller) translationRequest.current = null;
     }
   };
 
-  const cancelOcr = () => {
+  const cancelOcr = (message = "已停止這次辨識。") => {
     jobToken.current += 1;
+    translationRequest.current?.abort();
+    translationRequest.current = null;
     restartSandbox("OCR_CANCELLED");
     setRegions([]);
     setEngineUsed(null);
     setProgress(0);
     setStatus(loadedImage ? "ready" : "idle");
     setStatusText(loadedImage ? "圖片已就緒" : "等待選取圖片");
-    setNotice("已停止這次辨識。");
+    setNotice(message);
   };
 
   useEffect(() => {
@@ -1090,6 +1126,7 @@ export function SidePanel() {
   };
 
   const readyForRun = Boolean(loadedImage)
+    && (engine !== "openai" || apiSettingsLoaded)
     && !["selecting", "loading-image", "permission", "processing"].includes(status);
 
   return (
@@ -1259,10 +1296,14 @@ export function SidePanel() {
                   <span>{apiSettings.model.trim() ? "可測試" : "待設定"}</span>
                 </div>
                 <div className="api-fields">
+                  <p className="field-note">{apiSettingsLoaded
+                    ? "更換 API 端點後，請重新填寫該服務的 API Key 與模型。"
+                    : "正在載入已儲存的 API 設定…"}</p>
                   <label>
                     <span>Base URL</span>
                     <input
                       type="url"
+                      disabled={!apiSettingsLoaded}
                       value={apiSettings.baseUrl}
                       onChange={(event) => updateApiSetting("baseUrl", event.target.value)}
                       placeholder="https://api.openai.com/v1"
@@ -1273,6 +1314,7 @@ export function SidePanel() {
                     <span>API Key（本機服務可留白）</span>
                     <input
                       type="password"
+                      disabled={!apiSettingsLoaded}
                       value={apiSettings.apiKey}
                       onChange={(event) => updateApiSetting("apiKey", event.target.value)}
                       placeholder="只儲存在這台瀏覽器"
@@ -1283,6 +1325,7 @@ export function SidePanel() {
                   <label>
                     <span>Model</span>
                     <input
+                      disabled={!apiSettingsLoaded}
                       value={apiSettings.model}
                       onChange={(event) => updateApiSetting("model", event.target.value)}
                       placeholder="gpt-5.6"
@@ -1300,12 +1343,12 @@ export function SidePanel() {
                     <button
                       className="button button-secondary"
                       type="button"
-                      disabled={apiConnection.tone === "testing"}
+                      disabled={!apiSettingsLoaded || apiConnection.tone === "testing"}
                       onClick={testApiConnection}
                     >
                       {apiConnection.tone === "testing" ? "正在測試…" : "測試連線並載入模型"}
                     </button>
-                    <button className="button button-quiet" type="button" onClick={saveSettings}>
+                    <button className="button button-quiet" type="button" disabled={!apiSettingsLoaded} onClick={saveSettings}>
                       {settingsSaved ? "已儲存" : "儲存設定"}
                     </button>
                   </div>
@@ -1336,7 +1379,7 @@ export function SidePanel() {
               </button>
             )}
             {status === "processing" ? (
-              <button className="button button-stop footer-primary" type="button" onClick={cancelOcr}>
+              <button className="button button-stop footer-primary" type="button" onClick={() => cancelOcr()}>
                 停止辨識 · {progress}%
               </button>
             ) : status === "selecting" ? (

@@ -21,7 +21,7 @@ PP-OCRv5 偵測與辨識模型已包含在擴充功能中，第一次辨識不�
 - 內建模型：PP-OCRv5 的 ONNX 偵測與辨識模型、ONNX Runtime 都封裝在擴充套件內，不需要模型網域權限。
 - OCR sandbox：Paddle 依賴的 OpenCV 需要動態執行程式，因此只在 Manifest 宣告的隔離頁面內執行；該頁面沒有 `chrome.*` API 或擴充套件儲存空間權限，只透過 `postMessage` 收發圖片位元組與 OCR 結果。
 - 選用網站權限：跨網域圖片或 OpenAI 相容 API 需要讀取時，才針對實際網域向使用者詢問。
-- API Key：只儲存在 `chrome.storage.local`，不會送到譯格自己的伺服器。
+- API Key：只儲存在 `chrome.storage.local`，不會送到譯格自己的伺服器。 更換 Base URL 後會清空舊金鑰和模型並停止舊端點的請求；已送達原服務的請求無法撤回。
 
 ## 開發驗證
 

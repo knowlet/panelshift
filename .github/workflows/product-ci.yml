@@ -34,4 +34,5 @@ jobs:
       - run: npm test
       - run: unzip -t artifacts/panelshift-chrome-extension.zip
       - run: npx playwright install --with-deps chromium
+      - run: node --test tests/extension-endpoint-isolation.test.mjs
       - run: npm run test:browser

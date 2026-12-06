@@ -11,7 +11,7 @@ const source = await readFile(process.env.PANELSHIFT_SOURCE ?? new URL("../exten
 const ast = ts.createSourceFile("SidePanel.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declarations = [];
 function visit(node) {
-  if (ts.isFunctionDeclaration(node) && ["translateWithCompatibleApi", "parseTranslationPayload", "isRecord"].includes(node.name?.text)) {
+  if (ts.isFunctionDeclaration(node) && ["translateWithCompatibleApi", "parseTranslationPayload", "isRecord", "endpointIdentity"].includes(node.name?.text)) {
     declarations.push(node.getText(ast));
   }
   if (ts.isVariableDeclaration(node) && ["updateApiSetting", "testApiConnection"].includes(node.name.getText(ast))) {
@@ -20,7 +20,7 @@ function visit(node) {
   ts.forEachChild(node, visit);
 }
 visit(ast);
-assert.equal(declarations.length, 5);
+assert.equal(declarations.length, 6);
 const compiled = ts.transpileModule(declarations.join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
@@ -44,7 +44,8 @@ function harness(operation, scenario) {
       Object.assign(settings, typeof update === "function" ? update(settings) : update);
     },
     setSettingsSaved() {},
-    apiTestToken: { current: 0 },
+    modelsRequest: { current: null },
+    translationRequest: { current: null },
     IDLE_API_CONNECTION: { tone: "idle", title: "", detail: "" },
     setApiConnection(value) { connection = value; },
     chrome: { permissions: { async request() { return true; } } },
@@ -97,7 +98,7 @@ function harness(operation, scenario) {
       };
     },
   });
-  vm.runInContext(`${compiled}\n globalThis.request = ${operation === "models" ? "testApiConnection" : "() => translateWithCompatibleApi([{ id: '1', sourceText: 'hello' }], apiSettings)"};\n globalThis.editSetting = updateApiSetting;`, context);
+  vm.runInContext(`${compiled}\n globalThis.request = ${operation === "models" ? "testApiConnection" : "() => translateWithCompatibleApi([{ id: '1', sourceText: 'hello' }], apiSettings, new AbortController())"};\n globalThis.editSetting = updateApiSetting;`, context);
   return {
     timers, signals,
     edit(field, value) { context.editSetting(field, value); },
@@ -199,6 +200,9 @@ test("models: a stalled previous base URL cannot replace a newer result", async 
   h.edit("baseUrl", "https://b.example/v1");
   assert.equal(h.connection.tone, "idle");
   assert.equal(h.models.length, 0);
+  await flush();
+  assert.equal(stale.settled, true);
+  assert.equal(h.signals[0].aborted, true);
   const current = await h.start();
   await h.advance(1_000);
   assert.equal(current.settled, false);
