@@ -32,7 +32,6 @@ export interface TranslationRegion {
 interface NormalizedItem extends RawOcrItem {
   id: string;
   rect: NormalizedRect;
-  polygon: Point[];
   orientation: Orientation;
 }
 
@@ -48,30 +47,11 @@ function intervalOverlap(a0: number, a1: number, b0: number, b1: number) {
   return overlap / Math.max(0.000001, Math.min(a1 - a0, b1 - b0));
 }
 
-function boundsFromPoints(points: Point[]): NormalizedRect | null {
-  if (points.length < 3) return null;
-  const xs = points.map(([x]) => x);
-  const ys = points.map(([, y]) => y);
-  const x0 = Math.min(...xs);
-  const x1 = Math.max(...xs);
-  const y0 = Math.min(...ys);
-  const y1 = Math.max(...ys);
-  if (x1 - x0 < 0.0005 || y1 - y0 < 0.0005) return null;
-  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-}
-
-function inferOrientation(
-  rect: NormalizedRect,
-  imageWidth: number,
-  imageHeight: number,
-  language: SourceLanguage,
-): Orientation {
-  // Normalized axes have different scales on non-square images. Compare the
-  // clipped box in pixels without changing its normalized overlay coordinates.
-  const width = rect.width * imageWidth;
-  const height = rect.height * imageHeight;
-  if (height >= width * 1.22) return "vertical";
-  if (width >= height * 1.22) return "horizontal";
+function inferOrientation(width: number, height: number, language: SourceLanguage): Orientation {
+  // Compare clipped pixel lengths at the inclusive 1.22 threshold. For
+  // integer OCR coordinates, both products are exact at supported image sizes.
+  if (height * 50 >= width * 61) return "vertical";
+  if (width * 50 >= height * 61) return "horizontal";
   return language === "en" ? "horizontal" : "vertical";
 }
 
@@ -90,14 +70,29 @@ function normalizeItem(
 ): NormalizedItem | null {
   if (!item.text.trim() || !Number.isFinite(item.score)) return null;
 
-  const polygon = item.poly
-    .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y))
-    .map(
-      ([x, y]) =>
-        [clamp(x / imageWidth), clamp(y / imageHeight)] as Point,
-    );
-  const rect = boundsFromPoints(polygon);
-  if (!rect) return null;
+  let left = imageWidth;
+  let right = 0;
+  let top = imageHeight;
+  let bottom = 0;
+  let points = 0;
+  for (const [x, y] of item.poly) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const px = clamp(x, 0, imageWidth);
+    const py = clamp(y, 0, imageHeight);
+    left = Math.min(left, px);
+    right = Math.max(right, px);
+    top = Math.min(top, py);
+    bottom = Math.max(bottom, py);
+    points++;
+  }
+  if (points < 3) return null;
+
+  // Retain normalized overlay coordinates and the original tiny-box filter;
+  // never round-trip through them to decide the direction of the text.
+  const x = left / imageWidth;
+  const y = top / imageHeight;
+  const rect = { x, y, width: right / imageWidth - x, height: bottom / imageHeight - y };
+  if (rect.width < 0.0005 || rect.height < 0.0005) return null;
 
   return {
     ...item,
@@ -105,8 +100,7 @@ function normalizeItem(
     score: clamp(item.score),
     id: `ocr-${String(index + 1).padStart(3, "0")}`,
     rect,
-    polygon,
-    orientation: inferOrientation(rect, imageWidth, imageHeight, language),
+    orientation: inferOrientation(right - left, bottom - top, language),
   };
 }
 
