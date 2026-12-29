@@ -26,33 +26,41 @@ const compiled = ts.transpileModule(declarations.join("\n"), {
 }).outputText;
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 
-function harness(operation, scenario) {
+function harness(operation, scenario, initialModel = "test-model") {
   const timers = new Map();
   const signals = [];
+  const requests = [];
+  const permissionDecisions = [];
   let nextTimer = 0;
   let now = 0;
   let models = [];
   let connection;
   let releaseBody;
   let openHeaders;
-  const settings = { baseUrl: "https://example.invalid/v1", apiKey: "", model: "test-model" };
+  const settings = { baseUrl: "https://example.invalid/v1", apiKey: "", model: initialModel };
   const context = vm.createContext({
     ...compatibleApi, URL, DOMException, AbortController,
-    apiSettings: settings,
+    apiSettings: { ...settings },
     setAvailableModels(value) { models = value; },
     setApiSettings(update) {
       Object.assign(settings, typeof update === "function" ? update(settings) : update);
     },
     setSettingsSaved() {},
     apiTestToken: { current: 0 },
+    apiModelEditToken: { current: 0 },
+    apiTestController: { current: null },
     IDLE_API_CONNECTION: { tone: "idle", title: "", detail: "" },
     setApiConnection(value) { connection = value; },
-    chrome: { permissions: { async request() { return true; } } },
+    chrome: { permissions: { async request() {
+      if (scenario === "permission-pending") return new Promise((resolve) => permissionDecisions.push(resolve));
+      return true;
+    } } },
     window: {
       setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, at: now + delay }); return id; },
       clearTimeout(id) { timers.delete(id); },
     },
-    async fetch(url, { signal }) {
+    async fetch(url, { signal, headers }) {
+      requests.push({ url, headers });
       signals.push(signal);
       const waitForAbort = () => new Promise((_resolve, reject) => {
         if (signal.aborted) reject(new DOMException("Aborted", "AbortError"));
@@ -99,13 +107,16 @@ function harness(operation, scenario) {
   });
   vm.runInContext(`${compiled}\n globalThis.request = ${operation === "models" ? "testApiConnection" : "() => translateWithCompatibleApi([{ id: '1', sourceText: 'hello' }], apiSettings)"};\n globalThis.editSetting = updateApiSetting;`, context);
   return {
-    timers, signals,
+    timers, signals, requests,
+    get model() { return settings.model; },
+    async permit(index, granted = true) { permissionDecisions[index](granted); await flush(); },
     edit(field, value) { context.editSetting(field, value); },
     async headers() { openHeaders(); await flush(); },
     async release() { releaseBody(); await flush(); },
     get models() { return models; }, get connection() { return connection; },
     async start() {
       const result = { settled: false };
+      context.apiSettings = { ...settings };
       context.request().then(value => Object.assign(result, { settled: true, value }), error => Object.assign(result, { settled: true, error }));
       await flush();
       return result;
@@ -217,4 +228,106 @@ test("models: a stalled previous base URL cannot replace a newer result", async 
   assert.equal(h.models.length, 1);
   assert.equal(h.models[0], "model-b");
   assert.equal(h.timers.size, 0);
+});
+
+test("models: pending permission cannot dispatch after editing Base URL", async () => {
+  const h = harness("models", "permission-pending");
+  const stale = await h.start();
+  h.edit("baseUrl", "https://b.example/v1");
+  await h.permit(0);
+  assert.equal(stale.settled, true);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.connection.tone, "idle");
+  assert.equal(h.timers.size, 0);
+});
+
+test("models: pending permission cannot dispatch after editing API key", async () => {
+  const h = harness("models", "permission-pending");
+  const stale = await h.start();
+  h.edit("apiKey", "synthetic-new-key");
+  await h.permit(0);
+  assert.equal(stale.settled, true);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.connection.tone, "idle");
+});
+
+test("models: newest permission grant is the only one that dispatches", async () => {
+  const h = harness("models", "permission-pending");
+  const stale = await h.start();
+  h.edit("baseUrl", "https://b.example/v1");
+  const current = await h.start();
+  await h.permit(1);
+  await h.permit(0);
+  assert.equal(stale.settled, true);
+  assert.equal(current.settled, true);
+  assert.equal(h.requests.length, 1);
+  assert.equal(new URL(h.requests[0].url).hostname, "b.example");
+  assert.equal(h.connection.tone, "success");
+});
+
+test("models: editing endpoint aborts in-flight response immediately", async () => {
+  const h = harness("models", "superseded");
+  const stale = await h.start();
+  h.edit("baseUrl", "https://b.example/v1");
+  await flush();
+  assert.equal(h.signals[0].aborted, true);
+  assert.equal(stale.settled, true);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.connection.tone, "idle");
+});
+
+test("models: starting a new test aborts the previous in-flight test", async () => {
+  const h = harness("models", "headers-stall");
+  const stale = await h.start();
+  const current = await h.start();
+  assert.equal(h.signals[0].aborted, true);
+  assert.equal(stale.settled, true);
+  assert.equal(h.signals[1].aborted, false);
+  assert.equal(h.timers.size, 1);
+  await h.advance(15_000);
+  assert.equal(current.settled, true);
+  assert.equal(h.timers.size, 0);
+});
+
+test("models: manual model entered during a request survives autofill", async () => {
+  const h = harness("models", "delayed-success", "");
+  await h.start();
+  h.edit("model", "my-manual-model");
+  await h.release();
+  assert.equal(h.model, "my-manual-model");
+  assert.equal(h.models[0], "test-model");
+  assert.equal(h.connection.tone, "success");
+});
+
+test("models: blank current model still autofills after successful test", async () => {
+  const h = harness("models", "delayed-success", "");
+  await h.start();
+  await h.release();
+  assert.equal(h.model, "test-model");
+  assert.equal(h.connection.tone, "success");
+});
+
+test("models: nonempty initial model is retained", async () => {
+  const h = harness("models", "delayed-success", "manual");
+  await h.start();
+  await h.release();
+  assert.equal(h.model, "manual");
+});
+
+test("models: an explicitly cleared model remains empty", async () => {
+  const h = harness("models", "delayed-success", "manual");
+  await h.start();
+  h.edit("model", "");
+  await h.release();
+  assert.equal(h.model, "");
+  assert.equal(h.connection.tone, "success");
+});
+
+test("models: an initially empty model typed then cleared remains empty", async () => {
+  const h = harness("models", "delayed-success", "");
+  await h.start();
+  h.edit("model", "manual");
+  h.edit("model", "");
+  await h.release();
+  assert.equal(h.model, "");
 });
