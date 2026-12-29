@@ -70,8 +70,12 @@ function inferOrientation(
   // clipped box in pixels without changing its normalized overlay coordinates.
   const width = rect.width * imageWidth;
   const height = rect.height * imageHeight;
-  if (height >= width * 1.22) return "vertical";
-  if (width >= height * 1.22) return "horizontal";
+  // Subtracting normalized endpoints and converting back to pixels introduces
+  // round-off proportional to the original image dimensions. Keep the
+  // inclusive aspect cutoff stable under equivalent uniform rescaling.
+  const roundoff = 8 * Number.EPSILON * Math.max(imageWidth, imageHeight);
+  if (height + roundoff >= width * 1.22) return "vertical";
+  if (width + roundoff >= height * 1.22) return "horizontal";
   return language === "en" ? "horizontal" : "vertical";
 }
 
