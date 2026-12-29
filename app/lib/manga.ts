@@ -62,10 +62,20 @@ function boundsFromPoints(points: Point[]): NormalizedRect | null {
 
 function inferOrientation(
   rect: NormalizedRect,
+  imageWidth: number,
+  imageHeight: number,
   language: SourceLanguage,
 ): Orientation {
-  if (rect.height >= rect.width * 1.22) return "vertical";
-  if (rect.width >= rect.height * 1.22) return "horizontal";
+  // Normalized axes have different scales on non-square images. Compare the
+  // clipped box in pixels without changing its normalized overlay coordinates.
+  const width = rect.width * imageWidth;
+  const height = rect.height * imageHeight;
+  // Subtracting normalized endpoints and converting back to pixels introduces
+  // round-off proportional to the original image dimensions. Keep the
+  // inclusive aspect cutoff stable under equivalent uniform rescaling.
+  const roundoff = 8 * Number.EPSILON * Math.max(imageWidth, imageHeight);
+  if (height + roundoff >= width * 1.22) return "vertical";
+  if (width + roundoff >= height * 1.22) return "horizontal";
   return language === "en" ? "horizontal" : "vertical";
 }
 
@@ -100,7 +110,7 @@ function normalizeItem(
     id: `ocr-${String(index + 1).padStart(3, "0")}`,
     rect,
     polygon,
-    orientation: inferOrientation(rect, language),
+    orientation: inferOrientation(rect, imageWidth, imageHeight, language),
   };
 }
 
