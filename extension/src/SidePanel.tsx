@@ -272,25 +272,25 @@ async function translateWithCompatibleApi(
         ],
       }),
     });
+
+    if (!response.ok) throw await compatibleApiResponseError(response);
+    let data: { choices?: Array<{ message?: { content?: string } }> };
+    try {
+      data = (await response.json()) as typeof data;
+    } catch (caught) {
+      throw new CompatibleApiError("invalid_json", { cause: caught });
+    }
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) throw new Error("TRANSLATION_EMPTY");
+    return parseTranslationPayload(content, regions);
   } catch (caught) {
-    if (caught instanceof DOMException && caught.name === "AbortError") {
+    if (controller.signal.aborted || (caught instanceof DOMException && caught.name === "AbortError")) {
       throw new CompatibleApiError("timeout", { cause: caught });
     }
     throw caught;
   } finally {
     window.clearTimeout(timeout);
   }
-
-  if (!response.ok) throw await compatibleApiResponseError(response);
-  let data: { choices?: Array<{ message?: { content?: string } }> };
-  try {
-    data = (await response.json()) as typeof data;
-  } catch (caught) {
-    throw new CompatibleApiError("invalid_json", { cause: caught });
-  }
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new Error("TRANSLATION_EMPTY");
-  return parseTranslationPayload(content, regions);
 }
 
 async function translateWithChrome(
@@ -371,6 +371,9 @@ export function SidePanel() {
   const resolveSandboxReady = useRef<(() => void) | null>(null);
   const sandboxRequests = useRef(new Map<string, SandboxRequest>());
   const jobToken = useRef(0);
+  const apiTestToken = useRef(0);
+  const apiModelEditToken = useRef(0);
+  const apiTestController = useRef<AbortController | null>(null);
   const jobId = useRef(crypto.randomUUID());
   const overlayRevision = useRef(0);
   const selectionToken = useRef(0);
@@ -780,14 +783,22 @@ export function SidePanel() {
 
   const updateApiSetting = (field: keyof ApiSettings, value: string) => {
     setSettingsSaved(false);
+    if (field === "model") apiModelEditToken.current += 1;
     setApiSettings((current) => ({ ...current, [field]: value }));
     if (field === "baseUrl" || field === "apiKey") {
+      apiTestToken.current += 1;
+      apiTestController.current?.abort();
+      apiTestController.current = null;
       setAvailableModels([]);
       setApiConnection(IDLE_API_CONNECTION);
     }
   };
 
   const testApiConnection = async () => {
+    const token = ++apiTestToken.current;
+    const modelEditToken = apiModelEditToken.current;
+    apiTestController.current?.abort();
+    apiTestController.current = null;
     let endpoint: string;
     let pattern: string;
     try {
@@ -814,9 +825,11 @@ export function SidePanel() {
       } catch (caught) {
         throw new CompatibleApiError("permission_denied", { cause: caught });
       }
+      if (apiTestToken.current !== token) return;
       if (!granted) throw new CompatibleApiError("permission_denied");
 
       const controller = new AbortController();
+      apiTestController.current = controller;
       const timeout = window.setTimeout(() => controller.abort(), 15_000);
       let response: Response;
       try {
@@ -826,37 +839,41 @@ export function SidePanel() {
           cache: "no-store",
           signal: controller.signal,
         });
+
+        if (!response.ok) throw await compatibleApiResponseError(response);
+        let payload: unknown;
+        try {
+          payload = await response.json();
+        } catch (caught) {
+          throw new CompatibleApiError("invalid_json", { cause: caught });
+        }
+        const modelIds = extractModelIds(payload);
+        if (apiTestToken.current !== token) return;
+        setAvailableModels(modelIds);
+        if (modelIds.length > 0) {
+          setApiSettings((current) => (apiModelEditToken.current !== modelEditToken || current.model.trim())
+            ? current : { ...current, model: modelIds[0] });
+        }
+        setApiConnection(modelIds.length > 0 ? {
+          tone: "success",
+          title: "連線成功",
+          detail: `已載入 ${modelIds.length} 個模型，可直接輸入篩選或從清單選擇。`,
+        } : {
+          tone: "warning",
+          title: "連線成功，但沒有模型清單",
+          detail: "服務回傳空的 data 陣列；請手動輸入 Model 後儲存。",
+        });
       } catch (caught) {
-        if (caught instanceof DOMException && caught.name === "AbortError") {
+        if (controller.signal.aborted || (caught instanceof DOMException && caught.name === "AbortError")) {
           throw new CompatibleApiError("timeout", { cause: caught });
         }
         throw caught;
       } finally {
         window.clearTimeout(timeout);
+        if (apiTestController.current === controller) apiTestController.current = null;
       }
-
-      if (!response.ok) throw await compatibleApiResponseError(response);
-      let payload: unknown;
-      try {
-        payload = await response.json();
-      } catch (caught) {
-        throw new CompatibleApiError("invalid_json", { cause: caught });
-      }
-      const modelIds = extractModelIds(payload);
-      setAvailableModels(modelIds);
-      if (!apiSettings.model.trim() && modelIds.length > 0) {
-        setApiSettings((current) => ({ ...current, model: modelIds[0] }));
-      }
-      setApiConnection(modelIds.length > 0 ? {
-        tone: "success",
-        title: "連線成功",
-        detail: `已載入 ${modelIds.length} 個模型，可直接輸入篩選或從清單選擇。`,
-      } : {
-        tone: "warning",
-        title: "連線成功，但沒有模型清單",
-        detail: "服務回傳空的 data 陣列；請手動輸入 Model 後儲存。",
-      });
     } catch (caught) {
+      if (apiTestToken.current !== token) return;
       const issue = describeCompatibleApiError(caught, "models");
       setAvailableModels([]);
       setApiConnection({ tone: "error", ...issue });
