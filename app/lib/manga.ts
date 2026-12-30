@@ -212,7 +212,9 @@ function clusterItems(items: NormalizedItem[]) {
   const groups = new Map<number, NormalizedItem[]>();
   items.forEach((item, index) => {
     const root = find(index);
-    groups.set(root, [...(groups.get(root) ?? []), item]);
+    const group = groups.get(root);
+    if (group) group.push(item);
+    else groups.set(root, [item]);
   });
   return [...groups.values()];
 }
@@ -276,9 +278,19 @@ export function buildTranslationRegions(
     const sourceText = ordered.map((item) => item.text).join(orientation === "vertical" ? "\n" : " ");
     const sourceLanguage = language === "auto" ? detectTextLanguage(sourceText) : language;
     const confidence = items.reduce((sum, item) => sum + item.score, 0) / items.length;
-    const pairScores = items.flatMap((item, itemIndex) =>
-      items.slice(itemIndex + 1).map((other) => pairScore(item, other)).filter((score) => score >= 0),
-    );
+    // Accumulate in the original pair order without allocating an array
+    // for every suffix or retaining all pair scores for the reduction.
+    let pairScoreSum = 0;
+    let pairScoreCount = 0;
+    for (let a = 0; a < items.length; a += 1) {
+      for (let b = a + 1; b < items.length; b += 1) {
+        const score = pairScore(items[a], items[b]);
+        if (score >= 0) {
+          pairScoreSum += score;
+          pairScoreCount += 1;
+        }
+      }
+    }
 
     return {
       id: `region-${String(index + 1).padStart(2, "0")}`,
@@ -291,7 +303,7 @@ export function buildTranslationRegions(
       sourceLanguage,
       mergeConfidence: items.length === 1
         ? 1
-        : pairScores.reduce((sum, score) => sum + score, 0) / Math.max(1, pairScores.length),
+        : pairScoreSum / Math.max(1, pairScoreCount),
     } satisfies TranslationRegion;
   });
 
